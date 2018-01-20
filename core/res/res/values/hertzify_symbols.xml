@@ -37,4 +37,7 @@
 
     <!-- Lockscreen rotation default -->
     <java-symbol type="bool" name="config_lockScreenRotationEnabledByDefault" />
+
+    <!-- Power menu -->
+    <java-symbol type="array" name="config_restartActionsList" />
 </resources>
