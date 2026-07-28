@@ -1998,9 +1998,9 @@ public final class PowerManagerService extends SystemService
                 mRequestWaitForNegativeProximity = true;
             }
 
+            removeWakeLockLocked(wakeLock, index);
             wakeLock.unlinkToDeath();
             wakeLock.setDisabled(true);
-            removeWakeLockLocked(wakeLock, index);
             mWakelockMapper.removeWakeLock(wakeLock);
         }
     }
@@ -6048,8 +6048,8 @@ public final class PowerManagerService extends SystemService
 
         @Override
         public void binderDied() {
-            unlinkToDeath();
             PowerManagerService.this.handleWakeLockDeath(this);
+            unlinkToDeath();
         }
 
         @Override
