@@ -1,14 +1,21 @@
 package android.security.trickystore;
 
 import android.os.Build;
+import android.os.ServiceManager;
 import android.os.SystemProperties;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Log;
+import android.util.Xml;
 
 import com.android.internal.org.bouncycastle.asn1.*;
 
+import org.xmlpull.v1.XmlPullParser;
+
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.lang.reflect.Method;
 import java.security.*;
 import java.security.cert.*;
 import java.time.LocalDate;
@@ -22,6 +29,8 @@ public final class AttestationUtils {
     private static byte[] sBootKey;
     private static byte[] sBootHash;
     private static volatile boolean sTeeBroken = false;
+    private static volatile int sKeyMintAidlVersion = 0;
+    private static volatile int sKeymasterHidlVersion = 0;
 
     private AttestationUtils() {}
 
@@ -206,26 +215,181 @@ public final class AttestationUtils {
     }
 
     public static int getAttestVersion() {
-        switch (Build.VERSION.SDK_INT) {
-            case Build.VERSION_CODES.Q:
-            case Build.VERSION_CODES.R:
-                return 4;
-            case Build.VERSION_CODES.S:
-            case Build.VERSION_CODES.S_V2:
-                return 100;
-            case Build.VERSION_CODES.TIRAMISU:
-                return 200;
-            case Build.VERSION_CODES.UPSIDE_DOWN_CAKE:
-            case Build.VERSION_CODES.VANILLA_ICE_CREAM:
-                return 300;
-            default:
-                return 400;
+        final int aidlVersion = getKeyMintAidlVersion();
+        if (aidlVersion > 0) {
+            // KeyMint AIDL backend: cap at 300 since v400+ needs a build-matching moduleHash.
+            return Math.max(100, Math.min(aidlVersion * 100, 300));
         }
+
+        // Legacy Keymaster HIDL backend (no KeyMint AIDL HAL): report pre-KeyMint
+        // attestation version based on detected HIDL version.
+        final int hidlKm = getKeymasterHidlVersion();
+        if (hidlKm >= 40) return 4;
+        if (hidlKm >= 30) return 3;
+        return 4;
     }
 
     public static int getKeymasterVersion() {
-        int attestVersion = getAttestVersion();
-        return attestVersion == 4 ? 41 : attestVersion;
+        final int attestVersion = getAttestVersion();
+        if (attestVersion < 100) {
+            final int hidlKm = getKeymasterHidlVersion();
+            if (hidlKm > 0) {
+                return hidlKm;
+            }
+            return 41;
+        }
+        return attestVersion;
+    }
+
+    private static int getKeyMintAidlVersion() {
+        int cached = sKeyMintAidlVersion;
+        if (cached != 0) return cached;
+
+        synchronized (AttestationUtils.class) {
+            cached = sKeyMintAidlVersion;
+            if (cached != 0) return cached;
+
+            int detected = detectKeyMintAidlFromVintf();
+            if (detected <= 0) {
+                detected = detectKeyMintAidlFromService();
+            }
+            sKeyMintAidlVersion = detected > 0 ? detected : -1;
+            return sKeyMintAidlVersion;
+        }
+    }
+
+    private static int detectKeyMintAidlFromVintf() {
+        int best = findHalVersionInVintf("android.hardware.security.keymint.IKeyMintDevice/",
+                new String[]{"4", "3", "2", "1"}, new int[]{4, 3, 2, 1});
+        if (best > 0) return best;
+
+        return scanManifestForHal("android.hardware.security.keymint.IKeyMintDevice", "aidl",
+                new String[]{"4", "3", "2", "1"}, new int[]{4, 3, 2, 1});
+    }
+
+    private static int detectKeyMintAidlFromService() {
+        try {
+            String[] services = ServiceManager.listServices();
+            if (services == null) return -1;
+            for (String name : services) {
+                if (name != null && name.startsWith("android.hardware.security.keymint.IKeyMintDevice/")) {
+                    return 3;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static int getKeymasterHidlVersion() {
+        int cached = sKeymasterHidlVersion;
+        if (cached != 0) return cached;
+
+        synchronized (AttestationUtils.class) {
+            cached = sKeymasterHidlVersion;
+            if (cached != 0) return cached;
+
+            int detected = findHalVersionInVintf("android.hardware.keymaster@",
+                    new String[]{"4.1", "4.0", "3.0"}, new int[]{41, 40, 30});
+            if (detected <= 0) {
+                detected = scanManifestForHal("android.hardware.keymaster", "hidl",
+                        new String[]{"4.1", "4.0", "3.0"}, new int[]{41, 40, 30});
+            }
+            sKeymasterHidlVersion = detected > 0 ? detected : -1;
+            return sKeymasterHidlVersion;
+        }
+    }
+
+    private static int findHalVersionInVintf(String prefix, String[] verPrefixes, int[] verCodes) {
+        try {
+            Class<?> vintfClass = Class.forName("android.os.VintfObject");
+            Method method = vintfClass.getMethod("getHalNamesAndVersions");
+            String[] entries = (String[]) method.invoke(null);
+            if (entries == null) return -1;
+
+            int best = -1;
+            for (String entry : entries) {
+                if (entry == null || !entry.startsWith(prefix)) continue;
+                String rest = entry.substring(prefix.length());
+                for (int i = 0; i < verPrefixes.length; i++) {
+                    if (rest.startsWith(verPrefixes[i])) {
+                        best = Math.max(best, verCodes[i]);
+                    }
+                }
+            }
+            return best;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static int scanManifestForHal(String targetName, String expectedFormat,
+            String[] verTokens, int[] verCodes) {
+        final String[] dirs = {
+                "/vendor/etc/vintf", "/odm/etc/vintf",
+                "/system/etc/vintf", "/system_ext/etc/vintf"
+        };
+        int best = -1;
+        for (String dir : dirs) {
+            best = Math.max(best, parseManifestFile(new File(dir, "manifest.xml"),
+                    targetName, expectedFormat, verTokens, verCodes));
+            File[] fragments = new File(dir, "manifest").listFiles();
+            if (fragments == null) continue;
+            for (File fragment : fragments) {
+                if (fragment.isFile() && fragment.getName().endsWith(".xml")) {
+                    best = Math.max(best, parseManifestFile(fragment,
+                            targetName, expectedFormat, verTokens, verCodes));
+                }
+            }
+        }
+        return best;
+    }
+
+    private static int parseManifestFile(File file, String targetName, String expectedFormat,
+            String[] verTokens, int[] verCodes) {
+        if (!file.isFile()) return -1;
+        int best = -1;
+        try (FileInputStream stream = new FileInputStream(file)) {
+            XmlPullParser parser = Xml.newPullParser();
+            parser.setInput(stream, "UTF-8");
+
+            boolean inTargetHal = false;
+            String halName = null;
+            int localVer = -1;
+
+            for (int event = parser.getEventType(); event != XmlPullParser.END_DOCUMENT;
+                    event = parser.next()) {
+                if (event == XmlPullParser.START_TAG) {
+                    String tag = parser.getName();
+                    if ("hal".equals(tag)) {
+                        String format = parser.getAttributeValue(null, "format");
+                        inTargetHal = (format == null && "hidl".equals(expectedFormat))
+                                || expectedFormat.equals(format);
+                        halName = null;
+                        localVer = -1;
+                    } else if (inTargetHal && "name".equals(tag)) {
+                        String text = parser.nextText().trim();
+                        if (halName == null) {
+                            halName = text;
+                        }
+                    } else if (inTargetHal && ("version".equals(tag) || "fqname".equals(tag))) {
+                        String val = parser.nextText().trim();
+                        for (int i = 0; i < verTokens.length; i++) {
+                            if (val.contains(verTokens[i])) {
+                                localVer = Math.max(localVer, verCodes[i]);
+                            }
+                        }
+                    }
+                } else if (event == XmlPullParser.END_TAG && "hal".equals(parser.getName())) {
+                    if (inTargetHal && targetName.equals(halName) && localVer > 0) {
+                        best = Math.max(best, localVer);
+                    }
+                    inTargetHal = false;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return best;
     }
 
     public static int getPatchLevel(boolean isLong) {
