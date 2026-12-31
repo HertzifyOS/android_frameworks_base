@@ -18,6 +18,7 @@ package android.security.trickystore;
 import android.app.ActivityManager;
 import android.app.IActivityManager;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.JsonReader;
@@ -40,6 +41,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class TrickyStoreService {
     private static final String TAG = "TrickyStoreService";
+    private static final long AMS_CACHE_TTL_MS = 5000L;
 
     private static TrickyStoreService sInstance;
 
@@ -50,6 +52,14 @@ public class TrickyStoreService {
     private volatile Boolean mTeeBroken = null;
     private volatile CustomPatchLevel mCustomPatchLevel = null;
     private volatile String mLastKeyboxFingerprint = null;
+
+    private volatile long mLastTargetsFetchMs = 0L;
+    private volatile long mLastKeyboxFetchMs = 0L;
+    private volatile long mLastPatchFetchMs = 0L;
+
+    private final Object mTargetsLock = new Object();
+    private final Object mKeyboxLock = new Object();
+    private final Object mPatchLock = new Object();
 
     private final KeyBoxManager mKeyBoxManager;
 
@@ -92,7 +102,24 @@ public class TrickyStoreService {
         Log.i(TAG, "TrickyStoreService initialized");
     }
 
+    private boolean isCacheFresh(long lastFetchMs) {
+        return lastFetchMs > 0L && (SystemClock.elapsedRealtime() - lastFetchMs) < AMS_CACHE_TTL_MS;
+    }
+
     public void refreshTargets() {
+        if (isCacheFresh(mLastTargetsFetchMs)) {
+            return;
+        }
+        synchronized (mTargetsLock) {
+            if (isCacheFresh(mLastTargetsFetchMs)) {
+                return;
+            }
+            refreshTargetsLocked();
+            mLastTargetsFetchMs = SystemClock.elapsedRealtime();
+        }
+    }
+
+    private void refreshTargetsLocked() {
         String content = fetchFromAms(IActivityManager::getSpoofTrickyStoreTarget);
         mHackPackages.clear();
         mGeneratePackages.clear();
@@ -180,6 +207,19 @@ public class TrickyStoreService {
     }
 
     public void refreshKeyBox() {
+        if (isCacheFresh(mLastKeyboxFetchMs)) {
+            return;
+        }
+        synchronized (mKeyboxLock) {
+            if (isCacheFresh(mLastKeyboxFetchMs)) {
+                return;
+            }
+            refreshKeyBoxLocked();
+            mLastKeyboxFetchMs = SystemClock.elapsedRealtime();
+        }
+    }
+
+    private void refreshKeyBoxLocked() {
         String raw = fetchFromAms(IActivityManager::getSpoofTrickyStoreKeyBox);
         if (raw == null || raw.isEmpty()) {
             mKeyBoxManager.clear();
@@ -200,8 +240,10 @@ public class TrickyStoreService {
 
         try {
             mKeyBoxManager.parseKeybox(xml);
-            mLastKeyboxFingerprint = fingerprint;
-            Log.i(TAG, "Keybox updated successfully");
+            if (mKeyBoxManager.hasKeyboxes()) {
+                mLastKeyboxFingerprint = fingerprint;
+                Log.i(TAG, "Keybox updated successfully");
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to update keybox", e);
         }
@@ -224,6 +266,19 @@ public class TrickyStoreService {
     }
 
     public void refreshPatchLevel() {
+        if (isCacheFresh(mLastPatchFetchMs)) {
+            return;
+        }
+        synchronized (mPatchLock) {
+            if (isCacheFresh(mLastPatchFetchMs)) {
+                return;
+            }
+            refreshPatchLevelLocked();
+            mLastPatchFetchMs = SystemClock.elapsedRealtime();
+        }
+    }
+
+    private void refreshPatchLevelLocked() {
         String content = fetchFromAms(IActivityManager::getSpoofTrickyStorePatch);
         if (content == null || content.isEmpty()) {
             mCustomPatchLevel = null;

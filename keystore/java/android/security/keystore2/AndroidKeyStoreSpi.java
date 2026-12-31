@@ -19,6 +19,7 @@ package android.security.keystore2;
 import static android.security.keystore2.AndroidKeyStoreCipherSpiBase.DEFAULT_MGF1_DIGEST;
 
 import android.annotation.NonNull;
+import android.content.pm.IPackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.security.keymint.EcCurve;
 import android.hardware.security.keymint.HardwareAuthenticatorType;
@@ -222,6 +223,13 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
 
     @Override
     public Certificate engineGetCertificate(String alias) {
+        if (!sInHack.get()) {
+            Certificate[] chain = engineGetCertificateChain(alias);
+            if (chain != null && chain.length > 0) {
+                return chain[0];
+            }
+        }
+
         KeyEntryResponse response = getKeyMetadata(alias);
 
         if (response == null) {
@@ -289,8 +297,15 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
             }
 
             int callingUid = android.os.Binder.getCallingUid();
-            String[] packages = android.app.ActivityThread.getPackageManager()
-                    .getPackagesForUid(callingUid);
+            String[] packages = null;
+            try {
+                IPackageManager pm = android.app.ActivityThread.getPackageManager();
+                if (pm != null) {
+                    packages = pm.getPackagesForUid(callingUid);
+                }
+            } catch (android.os.RemoteException e) {
+                Log.w(TAG, "TrickyStore: Failed to resolve packages for uid=" + callingUid, e);
+            }
 
             if (service.needHack(callingUid, packages)) {
                 Certificate[] hackedChain = CertificateHacker.hackCertificateChain(chain);
