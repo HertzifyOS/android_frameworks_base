@@ -11,6 +11,7 @@ import com.android.internal.org.bouncycastle.asn1.*;
 import java.io.ByteArrayInputStream;
 import java.security.*;
 import java.security.cert.*;
+import java.time.LocalDate;
 
 /**
  * @hide
@@ -34,9 +35,27 @@ public final class AttestationUtils {
 
     public static byte[] getBootKey() {
         if (sBootKey == null) {
+            sBootKey = getBootKeyFromProp();
+        }
+        if (sBootKey == null && !sTeeBroken) {
+            extractBootHashFromTee();
+        }
+        if (sBootKey == null) {
             sBootKey = generateRandomBytes(32);
         }
         return sBootKey;
+    }
+
+    public static byte[] getBootKeyFromProp() {
+        String digest = SystemProperties.get("ro.boot.vbmeta.public_key_digest", null);
+        if (digest == null || digest.length() != 64) {
+            return null;
+        }
+        try {
+            return hexStringToByteArray(digest);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public static byte[] getBootHash() {
@@ -84,7 +103,7 @@ public final class AttestationUtils {
     private static byte[] extractBootHashFromTee() {
         try {
             String alias = "trickystore_attestation_key";
-            
+
             KeyPairGenerator kpg = KeyPairGenerator.getInstance(
                 KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
             KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(alias,
@@ -94,42 +113,48 @@ public final class AttestationUtils {
                     .build();
             kpg.initialize(spec);
             kpg.generateKeyPair();
-            
+
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
             java.security.cert.Certificate[] chain = ks.getCertificateChain(alias);
-            
+
             if (chain == null || chain.length == 0) {
                 Log.e(TAG, "No certificate chain from AndroidKeyStore");
                 ks.deleteEntry(alias);
                 return null;
             }
-            
+
             X509Certificate leafCert = (X509Certificate) chain[0];
             byte[] extValue = leafCert.getExtensionValue("1.3.6.1.4.1.11129.2.1.17");
-            
+
             ks.deleteEntry(alias);
-            
+
             if (extValue == null) {
                 Log.e(TAG, "No attestation extension in certificate");
                 return null;
             }
-            
+
             ASN1InputStream ais = new ASN1InputStream(extValue);
             ASN1OctetString octet = (ASN1OctetString) ais.readObject();
             ais.close();
-            
+
             ASN1InputStream seqStream = new ASN1InputStream(octet.getOctets());
             ASN1Sequence keyDesc = (ASN1Sequence) seqStream.readObject();
             seqStream.close();
-            
+
             ASN1Sequence teeEnforced = (ASN1Sequence) keyDesc.getObjectAt(7);
-            
+
             for (int i = 0; i < teeEnforced.size(); i++) {
                 ASN1TaggedObject tagged = (ASN1TaggedObject) teeEnforced.getObjectAt(i);
                 if (tagged.getTagNo() == 704) {
                     ASN1Sequence rootOfTrust = (ASN1Sequence) tagged.getBaseObject();
                     if (rootOfTrust.size() >= 4) {
+                        if (sBootKey == null) {
+                            byte[] key = ((ASN1OctetString) rootOfTrust.getObjectAt(0)).getOctets();
+                            if (isNonZero(key)) {
+                                sBootKey = key;
+                            }
+                        }
                         ASN1OctetString bootHashOctet = (ASN1OctetString) rootOfTrust.getObjectAt(3);
                         byte[] hash = bootHashOctet.getOctets();
                         Log.i(TAG, "Extracted boot hash from TEE: " + bytesToHex(hash));
@@ -137,7 +162,7 @@ public final class AttestationUtils {
                     }
                 }
             }
-            
+
             Log.e(TAG, "RootOfTrust not found in TEE enforced list");
             return null;
         } catch (Exception e) {
@@ -168,7 +193,7 @@ public final class AttestationUtils {
             case Build.VERSION_CODES.TIRAMISU: return 130000;
             case Build.VERSION_CODES.UPSIDE_DOWN_CAKE: return 140000;
             case Build.VERSION_CODES.VANILLA_ICE_CREAM: return 150000;
-            default: return 160000;
+            default: return Build.VERSION.SDK_INT >= 37 ? 170000 : 160000;
         }
     }
 
@@ -196,7 +221,7 @@ public final class AttestationUtils {
     }
 
     public static int getPatchLevel(boolean isLong) {
-        TrickyStoreService.CustomPatchLevel customLevel = 
+        TrickyStoreService.CustomPatchLevel customLevel =
             TrickyStoreService.getInstance().getCustomPatchLevel();
         if (customLevel != null && customLevel.system != null) {
             Integer parsed = parsePatchLevel(customLevel.system, isLong);
@@ -206,7 +231,7 @@ public final class AttestationUtils {
     }
 
     public static int getVendorPatchLevel(boolean isLong) {
-        TrickyStoreService.CustomPatchLevel customLevel = 
+        TrickyStoreService.CustomPatchLevel customLevel =
             TrickyStoreService.getInstance().getCustomPatchLevel();
         if (customLevel != null && customLevel.vendor != null) {
             Integer parsed = parsePatchLevel(customLevel.vendor, isLong);
@@ -216,7 +241,7 @@ public final class AttestationUtils {
     }
 
     public static int getBootPatchLevel(boolean isLong) {
-        TrickyStoreService.CustomPatchLevel customLevel = 
+        TrickyStoreService.CustomPatchLevel customLevel =
             TrickyStoreService.getInstance().getCustomPatchLevel();
         if (customLevel != null && customLevel.boot != null) {
             Integer parsed = parsePatchLevel(customLevel.boot, isLong);
@@ -229,6 +254,11 @@ public final class AttestationUtils {
         if (value == null || value.equalsIgnoreCase("no") || value.equalsIgnoreCase("prop")) {
             return null;
         }
+        LocalDate now = LocalDate.now();
+        value = value.toUpperCase()
+                .replace("YYYY", String.format("%04d", now.getYear()))
+                .replace("MM", String.format("%02d", now.getMonthValue()))
+                .replace("DD", String.format("%02d", now.getDayOfMonth()));
 
         String normalized = value.replace("-", "");
         try {
@@ -252,8 +282,8 @@ public final class AttestationUtils {
         try {
             String[] parts = patchString.split("-");
             if (isLong && parts.length >= 3) {
-                return Integer.parseInt(parts[0]) * 10000 + 
-                       Integer.parseInt(parts[1]) * 100 + 
+                return Integer.parseInt(parts[0]) * 10000 +
+                       Integer.parseInt(parts[1]) * 100 +
                        Integer.parseInt(parts[2]);
             } else if (parts.length >= 2) {
                 return Integer.parseInt(parts[0]) * 100 + Integer.parseInt(parts[1]);
@@ -278,6 +308,14 @@ public final class AttestationUtils {
         byte[] bytes = new byte[length];
         new SecureRandom().nextBytes(bytes);
         return bytes;
+    }
+
+    private static boolean isNonZero(byte[] bytes) {
+        if (bytes == null) return false;
+        for (byte b : bytes) {
+            if (b != 0) return true;
+        }
+        return false;
     }
 
     private static byte[] hexStringToByteArray(String hex) {
